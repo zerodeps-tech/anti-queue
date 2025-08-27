@@ -1,0 +1,340 @@
+volumes:
+  vol-pg-main:
+  vol-pg-ingest:
+  vol-rabbit:
+  vol-valkey:
+  vol-wal:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: 'size=256m'
+  vol-logs:
+
+networks:
+  benchnet: { }
+
+services:
+  valkey:
+    labels:
+      - bench.osmetrics=1
+    image: valkey/valkey:latest
+    restart: unless-stopped
+    profiles: [ 'valkey' ]
+    command: [ 'valkey-server', '--appendonly', 'yes', '--appendfsync', 'always', '--loglevel', 'notice' ]
+    volumes: [ vol-valkey:/data ]
+    environment:
+      LOGLEVEL: 'info'
+    healthcheck:
+      test: [ "CMD", "valkey-cli", "--raw", "incr", "ping" ]
+      interval: 30s
+      timeout: 60s
+      retries: 10
+      start_period: 60s
+    networks:
+      benchnet: { }
+
+  postgres-main:
+    labels:
+      - bench.osmetrics=1
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+      POSTGRES_DB: ${PGDATABASE}
+    volumes:
+      - vol-pg-main:/var/lib/postgresql/data
+      - ./infra/db/main/init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: [ 'CMD-SHELL', 'pg_isready -U ${PGUSER} -d ${PGDATABASE}' ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      benchnet: { }
+
+  postgres-ingest:
+    labels:
+      - bench.osmetrics=1
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+      POSTGRES_DB: ${PGDATABASE}
+    volumes:
+      - vol-pg-ingest:/var/lib/postgresql/data
+      - ./infra/db/ingest/init:/docker-entrypoint-initdb.d
+    profiles: [ 'ingest' ]
+    healthcheck:
+      test: [ 'CMD-SHELL', 'pg_isready -U ${PGUSER} -d ${PGDATABASE}' ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      benchnet: { }
+
+  rabbitmq:
+    labels:
+      - bench.osmetrics=1
+    image: rabbitmq:4.1-management
+    profiles: [ 'rabbit' ]
+    environment:
+      RABBITMQ_DEFAULT_USER: 'rmq'
+      RABBITMQ_DEFAULT_PASS: 'rmqpass'
+    volumes:
+      - ./infra/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./infra/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+    healthcheck:
+      test: [ 'CMD', 'rabbitmq-diagnostics', 'ping' ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks:
+      benchnet: { }
+
+  # ========== LOADGEN ==========
+  loadgen:
+    build: { context: ., dockerfile: infra/docker/autocannon.Dockerfile }
+    command: [ 'node', 'infra/load/generator.mjs' ]
+    environment:
+      TARGET: http://api:${API_PORT}/tasks
+      RPS: ${RPS}
+      DURATION: ${DURATION}
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'load' ]
+    networks:
+      benchnet: { }
+
+  # ========== OS METRICS ==========
+  telegraf:
+    user: 'root'
+    image: telegraf:latest
+    hostname: telegraf
+    pid: 'host'
+    networks:
+      benchnet: { }
+    profiles: [ 'wal', 'ingest', 'valkey', 'rabbit' ]
+    entrypoint:
+      [
+        '/bin/sh',
+        '-lc',
+        'install -d -o 1000 -g 1000 -m 0775 /data/logs && exec telegraf --config /etc/telegraf/telegraf.conf'
+      ]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/hostfs:ro
+      - ./infra/telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+      - vol-logs:/data/logs
+    environment:
+      - HOST_PROC=/host/proc
+      - HOST_SYS=/host/sys
+      - HOST_MOUNT_PREFIX=/hostfs
+    restart: unless-stopped
+
+  # ========== WAL ==========
+  api-wal:
+    labels:
+      - bench.osmetrics=1
+    build:
+      context: .
+      dockerfile: infra/docker/node-base.Dockerfile
+    command: [ 'node', 'apps/wal-api/index.mjs' ]
+    restart: on-failure
+    environment:
+      API_PORT: ${API_PORT}
+      WAL_DIR: ${WAL_DIR}
+      BATCH_SIZE: ${BATCH_WAL_SIZE}
+      PGHOST_MAIN: postgres-main
+      PGPORT_MAIN: ${PGPORT_MAIN}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+    depends_on:
+      postgres-main:
+        condition: service_healthy
+    volumes:
+      - vol-wal:/data/wal
+      - vol-logs:/data/logs
+      - ./:/app:ro
+    profiles: [ 'wal' ]
+    networks:
+      benchnet:
+        aliases: [ 'api' ]
+
+  worker-wal:
+    labels:
+      - bench.osmetrics=1
+    build:
+      context: .
+      dockerfile: infra/docker/node-base.Dockerfile
+    command: [ 'node', 'apps/wal-worker/worker.mjs' ]
+    restart: on-failure
+    environment:
+      WAL_DIR: ${WAL_DIR}
+      BATCH_SIZE: ${BATCH_WORKER_SIZE}
+      CONCURRENCY: ${WAL_WORKER_CONCURRENCY}
+      MODE: ${WAL_MODE}
+      PGHOST_MAIN: postgres-main
+      PGPORT_MAIN: ${PGPORT_MAIN}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+    depends_on:
+      postgres-main:
+        condition: service_healthy
+    volumes:
+      - vol-wal:/data/wal
+      - vol-logs:/data/logs
+      - ./:/app:ro
+    profiles: [ 'wal' ]
+    networks:
+      benchnet: { }
+
+  # ========== INGEST ==========
+  api-ingest:
+    labels:
+      - bench.osmetrics=1
+    build: { context: ., dockerfile: infra/docker/node-base.Dockerfile }
+    command: [ 'node', 'apps/ingest-api/index.mjs' ]
+    restart: on-failure
+    environment:
+      API_PORT: ${API_PORT}
+      PGHOST_INGEST: postgres-ingest
+      PGPORT_INGEST: ${PGPORT_INGEST}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+    depends_on:
+      postgres-ingest:
+        condition: service_healthy
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'ingest' ]
+    networks:
+      benchnet:
+        aliases: [ 'api' ]
+
+  worker-ingest:
+    labels:
+      - bench.osmetrics=1
+    build: { context: ., dockerfile: infra/docker/node-base.Dockerfile }
+    command: [ 'node', 'apps/ingest-worker/worker.mjs' ]
+    restart: on-failure
+    environment:
+      PGHOST_INGEST: postgres-ingest
+      PGPORT_INGEST: ${PGPORT_INGEST}
+      PGHOST_MAIN: postgres-main
+      PGPORT_MAIN: ${PGPORT_MAIN}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+      BATCH_SIZE: ${BATCH_WORKER_SIZE}
+      IDLE_MS: ${INGEST_IDLE_MS}
+      CONCURRENCY: ${INGEST_WORKER_CONCURRENCY}
+      MODE: ${INGEST_MODE}
+    depends_on:
+      postgres-main:
+        condition: service_healthy
+      postgres-ingest:
+        condition: service_healthy
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'ingest' ]
+    networks:
+      benchnet: { }
+
+  # ========== RABBIT ==========
+  api-rabbit:
+    labels:
+      - bench.osmetrics=1
+    build: { context: ., dockerfile: infra/docker/node-base.Dockerfile }
+    command: [ 'node', 'apps/rabbit-api/index.mjs' ]
+    restart: on-failure
+    environment:
+      API_PORT: ${API_PORT}
+      RABBIT_URL: ${RABBIT_URL:-amqp://rmq:rmqpass@rabbitmq:5672}
+      RABBIT_QUEUE: ${RABBIT_QUEUE}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'rabbit' ]
+    networks:
+      benchnet:
+        aliases: [ 'api' ]
+
+  worker-rabbit:
+    labels:
+      - bench.osmetrics=1
+    build: { context: ., dockerfile: infra/docker/node-base.Dockerfile }
+    command: [ 'node', 'apps/rabbit-worker/worker.mjs' ]
+    restart: on-failure
+    environment:
+      RABBIT_URL: ${RABBIT_URL:-amqp://rmq:rmqpass@rabbitmq:5672}
+      PGHOST_MAIN: postgres-main
+      PGPORT_MAIN: ${PGPORT_MAIN}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+      BATCH_SIZE: ${BATCH_WORKER_SIZE}
+      RABBIT_QUEUE: ${RABBIT_QUEUE}
+      MODE: ${RABBIT_MODE}
+      CONCURRENCY: ${RABBIT_WORKER_CONCURRENCY}
+    depends_on:
+      postgres-main:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'rabbit' ]
+    networks:
+      benchnet: { }
+
+  # ========== VALKEY ==========
+  api-valkey:
+    labels:
+      - bench.osmetrics=1
+    build: { context: ., dockerfile: infra/docker/node-base.Dockerfile }
+    command: [ 'node', 'apps/valkey-api/index.mjs' ]
+    restart: on-failure
+    environment:
+      API_PORT: ${API_PORT}
+      VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
+      VALKEY_STREAM: ${VALKEY_STREAM}
+      VALKEY_MAXLEN: ${VALKEY_MAXLEN}
+    depends_on:
+      valkey:
+        condition: service_healthy
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'valkey' ]
+    networks:
+      benchnet:
+        aliases: [ 'api' ]
+
+  worker-valkey:
+    labels:
+      - bench.osmetrics=1
+    build: { context: ., dockerfile: infra/docker/node-base.Dockerfile }
+    command: [ 'node', 'apps/valkey-worker/worker.mjs' ]
+    restart: on-failure
+    environment:
+      VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
+      VALKEY_STREAM: ${VALKEY_STREAM}
+      VALKEY_GROUP: ${VALKEY_GROUP}
+      VALKEY_CONSUMER: ${VALKEY_CONSUMER}
+      VALKEY_BLOCK_MS: ${VALKEY_BLOCK_MS}
+      VALKEY_CLAIM_IDLE_MS: ${VALKEY_CLAIM_IDLE_MS}
+      PGHOST_MAIN: postgres-main
+      PGPORT_MAIN: ${PGPORT_MAIN}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      PGDATABASE: ${PGDATABASE}
+      BATCH_SIZE: ${BATCH_WORKER_SIZE}
+      MODE: ${VALKEY_MODE}
+      CONCURRENCY: ${VALKEY_WORKER_CONCURRENCY}
+    depends_on:
+      postgres-main:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    volumes: [ vol-logs:/data/logs, ./:/app:ro ]
+    profiles: [ 'valkey' ]
+    networks:
+      benchnet: { }

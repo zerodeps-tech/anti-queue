@@ -1,0 +1,26 @@
+{
+  "vhosts": [
+    {
+      "name": "/"
+    }
+  ],
+  "users": [
+    {
+      "name": "rmq",
+      "password": "rmqpassword",
+      "tags": "administrator"
+    }
+  ],
+  "permissions": [
+    {
+      "user": "rmq",
+      "vhost": "/",
+      "configure": ".*",
+      "write": ".*",
+      "read": ".*"
+    }
+  ],
+  "topic_permissions": [],
+  "parameters": [],
+  "global_parameters": []
+}

@@ -1,0 +1,51 @@
+{
+  "name": "queue-bench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Research testbed comparing WAL, Ingest DB, Valkey Streams, and RabbitMQ under strict latency SLA and zero-loss durability.",
+  "license": "MIT",
+  "author": "zero_deps",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "lint": "eslint . --ext .js,.mjs",
+    "format": "prettier . --write",
+    "check": "prettier . --check && eslint . --ext .js,.mjs",
+    "fix": "prettier . --write && eslint . --ext .js,.mjs --fix",
+    "bench:all": "export $(cat .env 2>/dev/null | xargs) && ./scripts/run-all.sh",
+    "up:wal": "make up-wal",
+    "up:ingest": "make up-ingest",
+    "up:rabbit": "make up-rabbit",
+    "up:valkey": "make up-valkey",
+    "load:wal": "make load-wal",
+    "load:ingest": "make load-ingest",
+    "load:rabbit": "make load-rabbit",
+    "load:valkey": "make load-valkey",
+    "down": "make down-all",
+    "parse-logs": "node analizer/analyze-logs.mjs",
+    "export-logs": "bash ./scripts/export-logs.sh",
+    "analyze": "node analizer/analyze-logs.mjs"
+  },
+  "dependencies": {
+    "@valkey/client": "^1.0.0",
+    "amqplib": "^0.10.8",
+    "pg": "^8.16.3",
+    "autocannon": "^8.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.28.0",
+    "@stylistic/eslint-plugin": "^4.4.1",
+    "eslint": "^9.28.0",
+    "eslint-config-prettier": "^10.1.5",
+    "eslint-plugin-import": "^2.31.0",
+    "eslint-plugin-jsdoc": "^51.0.1",
+    "eslint-plugin-n": "^17.20.0",
+    "eslint-plugin-prettier": "^5.4.1",
+    "eslint-plugin-promise": "^7.2.1",
+    "globals": "^16.2.0",
+    "prettier": "^3.5.3"
+  },
+  "keywords": []
+}

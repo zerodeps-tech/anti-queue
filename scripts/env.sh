@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCENARIOS=(${SCENARIOS:-wal ingest rabbit valkey})
+MAKE="${MAKE:-make}"
+
+DEFAULT_FAULT="worker-kill"
+FAULT_KIND="${FAULT_KIND:-$DEFAULT_FAULT}"
+FAULT_AT="${FAULT_AT:-180}"
+FAULT_TIME="${FAULT_TIME:-30}"
+
+RPS="${RPS:-500}"
+WARM="${WARM:-30}"
+DURATION="${DURATION:-360}"
+COOLDOWN="${COOLDOWN:-30}"
+
+KEEP_UP="${KEEP_UP:-0}"
+EXPORT_LOGS="${EXPORT_LOGS:-1}"
+
+DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-600}"
+API_PORT="${API_PORT:-8080}"
+TARGET="${TARGET:-http://api:${API_PORT}/tasks}"
+
+NOW_TS="$(date +%Y%m%d-%H%M%S)"
+RUN_ID_DEFAULT="rps${RPS}-dur${DURATION}-${FAULT_KIND}-${NOW_TS}"
+RUN_ID="${RUN_ID:-$RUN_ID_DEFAULT}"
